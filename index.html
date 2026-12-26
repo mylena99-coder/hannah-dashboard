@@ -560,7 +560,7 @@ function normalize(s){
     if(+x.b>0) d.days[k].b=Math.round(+x.b);
     if(+x.j>0) d.days[k].j=Math.min(99999,Math.round(+x.j));
   });
-  d.banked=+s.banked||0; d.bonus=+s.bonus||0; d.spent=+s.spent||0; d.pq=Math.round(+s.pq)||0;
+  d.banked=+s.banked||0; d.bonus=+s.bonus||0; d.spent=+s.spent||0; d.pq=Math.round(+s.pq)||0; d.rev=+s.rev||0;
   d.pup=normPup(s.pup);
   if(Array.isArray(s.books)) d.books=s.books.filter(function(b){return b&&b.id&&b.t}).slice(-500).map(function(b){return {id:String(b.id),t:String(b.t).slice(0,60),k:b.k==="en"?"en":"ko",d:String(b.d||"")}});
   if(Array.isArray(s.miss)) d.miss=s.miss.filter(function(m){return m&&typeof m.q==="string"&&Array.isArray(m.ch)&&typeof m.ans==="string"}).slice(-40).map(function(m){return {s:String(m.s||"ko"),q:m.q,ch:m.ch.map(String),ans:m.ans}});
@@ -614,24 +614,126 @@ function prune(){
   var ws=Object.keys(state.weeks).sort(); while(ws.length>26){var w=ws.shift(); state.banked+=state.weeks[w].stars||0; delete state.weeks[w]}
 }
 
-/* ---------- storage: shared db when available, this browser otherwise ---------- */
-var docRef=null, writing=false, dirty=false, syncEl=document.getElementById("sync");
+/* ---------- storage: this browser, plus an optional cloud copy (Firebase Realtime Database over REST) ---------- */
+var CLOUD_URL="";   /* 저장소 주소를 여기에 적어 두면 모든 기기가 같은 저장소를 써요 */
+var syncEl=document.getElementById("sync"),cloud={url:"",key:"",ready:false,pushT:null,busy:false,again:false,savedAt:0,err:false,startRev:0,pushedRev:0};
+var cloudMsg="",cloudList=null,cloudArm=null;
 function setSync(t){syncEl.textContent=t}
-function save(){
-  checkBadges();
-  try{localStorage.setItem(LS,JSON.stringify(state))}catch(e){}
-  if(!docRef) return; dirty=true; pump();
+function cleanUrl(u){u=String(u||"").trim().replace(/\/+$/,""); return /^https:\/\/[a-z0-9.-]+\.(firebaseio\.com|firebasedatabase\.app)$/i.test(u)?u:""}
+function cleanKey(k){k=String(k||"").trim().replace(/[.$#\[\]\/\s&=]/g,""); return k.length>=8&&k.length<=64?k:""}
+function cloudOn(){return !!(cloud.url&&cloud.key)}
+function cloudStoreCfg(){try{localStorage.setItem(LS+"-cloud",JSON.stringify({url:cloud.url,key:cloud.key}))}catch(e){}}
+function cloudLoadCfg(){
+  var hp={},ls={};
+  location.hash.replace(/^#/,"").split("&").forEach(function(p){var i=p.indexOf("="); if(i>0){try{hp[p.slice(0,i)]=decodeURIComponent(p.slice(i+1))}catch(e){}}});
+  try{ls=JSON.parse(localStorage.getItem(LS+"-cloud")||"{}")||{}}catch(e){}
+  cloud.url=cleanUrl(hp.db)||cleanUrl(ls.url)||cleanUrl(CLOUD_URL); cloud.key=cleanKey(hp.k)||cleanKey(ls.key);
+  if(cloudOn()) cloudStoreCfg();
 }
-function pump(){
-  if(writing) return; writing=true;
-  (function loop(retried){
-    if(!dirty){writing=false; return}
-    dirty=false;
-    docRef.set(JSON.parse(JSON.stringify(state))).then(function(){setSync("다른 기기에서도 같은 기록이 보여요"); loop(false)},function(err){
-      if(err&&err.code==="unavailable"&&!retried){dirty=true; setTimeout(function(){loop(true)},600+Math.random()*600)}
-      else{writing=false; setSync("지금은 저장하지 못했어요. 이 기기에는 남아 있어요.")}
+function cloudLink(){return location.origin+location.pathname+"#"+(cleanUrl(CLOUD_URL)===cloud.url?"":"db="+encodeURIComponent(cloud.url)+"&")+"k="+encodeURIComponent(cloud.key)}
+function cloudReq(method,sub,body,q,keep){
+  var opt={method:method,cache:"no-store"};
+  if(body!=null){opt.body=JSON.stringify(body); if(keep&&opt.body.length<20000) opt.keepalive=true}
+  return fetch(cloud.url+"/boards/"+encodeURIComponent(cloud.key)+"/"+sub+".json"+(q||""),opt).then(function(r){ if(!r.ok) throw new Error("http "+r.status); return r.json() });
+}
+function hm(t){var d=new Date(t),hh=d.getHours(); return (hh<12?"오전 ":"오후 ")+((hh+11)%12+1)+":"+pad(d.getMinutes())}
+function cloudStatus(){
+  if(!cloudOn()) setSync("기록이 이 기기에만 있어요. 부모님 메뉴에서 자동 저장을 켜면 지워져도 되살릴 수 있어요.");
+  else if(cloud.err) setSync("자동 저장에 연결하지 못했어요. 이 기기에는 남아 있고, 연결되면 다시 저장해요.");
+  else if(!cloud.ready) setSync("저장된 기록을 확인하는 중이에요");
+  else setSync(cloud.savedAt?"자동 저장됨 · "+hm(cloud.savedAt):"자동 저장이 켜져 있어요");
+}
+function adopt(rec,keepRev){
+  var s; try{s=JSON.parse(rec.json)}catch(e){return false}
+  if(!s||typeof s!=="object"||!s.cfg) return false;
+  state=normalize(s); state.rev=keepRev?(+rec.rev||Date.now()):Date.now();
+  try{localStorage.setItem(LS,JSON.stringify(state))}catch(e){}
+  quiz=null; render(); return true;
+}
+function cloudPull(first){
+  if(!cloudOn()||cloud.busy) return;
+  cloud.busy=true;
+  cloudReq("GET","state/rev").then(function(rev){
+    rev=+rev||0; var mine=first?cloud.startRev:(state.rev||0);
+    if(rev>mine&&(first||!cloud.pushT)) return cloudReq("GET","state").then(function(rec){
+      if(rec&&rec.json&&adopt(rec,true)){cloud.pushedRev=state.rev; cloud.savedAt=Date.now(); if(first&&!cloud.startRev) toast("저장해 둔 기록을 불러왔어요")}
     });
-  })(false);
+  }).then(function(){cloud.err=false; cloud.ready=true},function(){cloud.err=true}).then(function(){
+    cloud.busy=false; cloudStatus();
+    if(cloud.ready&&(state.rev||0)>cloud.pushedRev) cloudPush();
+  });
+}
+function cloudQueue(){ if(!cloudOn()) return; clearTimeout(cloud.pushT); cloud.pushT=setTimeout(cloudPush,1500) }
+function cloudPush(keep){
+  clearTimeout(cloud.pushT); cloud.pushT=null;
+  if(!cloudOn()||!cloud.ready) return;
+  if(cloud.busy){cloud.again=true; return}
+  cloud.busy=true;
+  var rec={rev:state.rev||Date.now(),at:new Date().toISOString(),json:JSON.stringify(state)},snapAt=0;
+  try{snapAt=+localStorage.getItem(LS+"-snap")||0}catch(e){}
+  var p=cloudReq("PUT","state",rec,"",keep);
+  if(!keep&&(Date.now()-snapAt>30*60*1000||keyOf(new Date(snapAt))!==today()))
+    p=p.then(function(){return cloudReq("PUT","daily/"+today(),rec)}).then(function(){try{localStorage.setItem(LS+"-snap",String(Date.now()))}catch(e){} return cloudPrune()});
+  p.then(function(){cloud.err=false; cloud.savedAt=Date.now(); cloud.pushedRev=rec.rev},function(){cloud.err=true}).then(function(){
+    cloud.busy=false; cloudStatus(); if(cloud.again){cloud.again=false; cloudQueue()} });
+}
+function cloudPrune(){
+  return cloudReq("GET","daily",null,"?shallow=true").then(function(m){var ks=Object.keys(m||{}).sort(),jobs=[];
+    while(ks.length>14) jobs.push(cloudReq("DELETE","daily/"+ks.shift())); return Promise.all(jobs)}).catch(function(){});
+}
+function cloudTick(){
+  if(!cloudOn()||document.hidden) return;
+  if(!cloud.ready) cloudPull(true); else if((state.rev||0)>cloud.pushedRev) cloudPush(); else cloudPull(false);
+}
+function cloudConnect(url,key){
+  var u=cleanUrl(url)||cleanUrl(CLOUD_URL),k=cleanKey(key);
+  if(!u){cloudMsg="저장소 주소는 https://…firebasedatabase.app 또는 https://…firebaseio.com 형태여야 해요."; renderParent(); return}
+  if(!k){cloudMsg="가족 암호는 띄어쓰기 없이 8자 이상으로 정해 주세요."; renderParent(); return}
+  cloud.url=u; cloud.key=k; cloud.ready=false; cloud.err=false; cloud.pushedRev=0; cloud.startRev=state.rev||0; cloudList=null;
+  cloudMsg="연결하는 중이에요…"; renderParent();
+  cloudReq("GET","state/rev").then(function(){cloudStoreCfg(); cloudMsg="연결됐어요. 이제 체크할 때마다 자동으로 저장돼요."; cloudPull(true)},
+    function(){cloud.url=""; cloud.key=""; cloudLoadCfg(); cloudMsg="연결하지 못했어요. 저장소 주소와 규칙을 다시 확인해 주세요."}).then(function(){cloudStatus(); renderParent()});
+}
+function cloudOff(){cloud.url=""; cloud.key=""; cloud.ready=false; cloudList=null; try{localStorage.removeItem(LS+"-cloud")}catch(e){} cloudMsg="자동 저장을 껐어요. 저장소에 올라간 기록은 그대로 남아 있어요."; cloudStatus(); renderParent()}
+function cloudShowList(){
+  cloudMsg="백업 목록을 불러오는 중이에요…"; renderParent();
+  cloudReq("GET","daily",null,"?shallow=true").then(function(m){cloudList=Object.keys(m||{}).sort().reverse(); cloudMsg=cloudList.length?"":"아직 날짜별 백업이 없어요."},function(){cloudMsg="백업 목록을 불러오지 못했어요."}).then(renderParent);
+}
+function cloudRestore(day){
+  cloudReq("GET","daily/"+day).then(function(rec){ if(rec&&adopt(rec,false)){cloudArm=null; cloudMsg=day+" 기록으로 되돌렸어요."; cloudQueue(); toast("기록을 되돌렸어요")} else cloudMsg="그 날짜의 백업을 읽지 못했어요." },
+    function(){cloudMsg="그 날짜의 백업을 읽지 못했어요."}).then(renderParent);
+}
+function cloudSection(){
+  var sec=h("section",null,h("h3",{text:"자동 저장"})),on=cloudOn();
+  sec.appendChild(h("p",{"class":"hint",text:on?"체크할 때마다 저장소에 올리고, 날짜별 백업을 14일 치 남겨 둬요. 이 기기의 기록이 지워져도 다시 열면 되살아나요.":"무료 저장소(Firebase)를 한 번 연결해 두면 체크할 때마다 자동으로 저장돼요. 기기의 기록이 지워져도 되살릴 수 있어요."}));
+  if(!on){
+    var u=h("input",{"class":"in t",id:"cUrl",value:cleanUrl(CLOUD_URL),placeholder:"https://…firebasedatabase.app",autocomplete:"off",autocapitalize:"off"}),
+        k=h("input",{"class":"in t",id:"cKey",placeholder:"8자 이상, 띄어쓰기 없이",autocomplete:"off",autocapitalize:"off"});
+    sec.appendChild(h("div",{"class":"row"},h("label",{"for":"cUrl",text:"저장소 주소"}),u));
+    sec.appendChild(h("div",{"class":"row"},h("label",{"for":"cKey",text:"가족 암호 (다른 기기를 연결할 때 똑같이 적어요)"}),k,
+      h("button",{type:"button","class":"btn ghost",text:"암호 만들어 주기",onclick:function(){var a="abcdefghjkmnpqrstuvwxyz23456789",s="",i; for(i=0;i<16;i++) s+=a[Math.floor(Math.random()*a.length)]; k.value=s}})));
+    sec.appendChild(h("div",{"class":"row"},h("button",{type:"button","class":"btn",text:"연결하기",onclick:function(){cloudConnect(u.value,k.value)}})));
+  } else {
+    var link=h("input",{"class":"in t",id:"cLink",value:cloudLink(),readonly:true,"aria-label":"연결 주소",onfocus:function(){this.select()}});
+    sec.appendChild(h("p",{text:cloud.err?"지금은 저장소에 연결되지 않아요.":cloud.savedAt?"마지막 저장: "+hm(cloud.savedAt):"연결돼 있어요."}));
+    sec.appendChild(h("div",{"class":"row"},h("label",{"for":"cLink",text:"연결 주소 (암호가 들어 있으니 가족끼리만 보세요)"}),link,
+      h("button",{type:"button","class":"btn ghost",text:"복사",onclick:function(){link.select(); try{navigator.clipboard.writeText(link.value).then(function(){cloudMsg="연결 주소를 복사했어요."; renderParent()},function(){})}catch(e){}}})));
+    sec.appendChild(h("p",{"class":"hint",text:"아이패드에서 이 주소를 열고 홈 화면에 추가해 두세요. 그 아이콘으로 열면 기록이 지워진 뒤에도 자동으로 되살아나요. 다른 기기에서도 이 주소로 열면 같은 기록이 보여요."}));
+    var row=h("div",{"class":"row"},h("button",{type:"button","class":"btn ghost",text:"날짜별 백업 보기",onclick:cloudShowList}),
+      h("button",{type:"button","class":"btn ghost",text:"자동 저장 끄기",onclick:cloudOff}));
+    sec.appendChild(row);
+    if(cloudList) cloudList.forEach(function(day){
+      sec.appendChild(h("div",{"class":"row"},h("span",{"class":"in t",text:(+day.slice(5,7))+"월 "+(+day.slice(8))+"일 백업"}),
+        h("button",{type:"button","class":"btn "+(cloudArm===day?"warn":"ghost"),text:cloudArm===day?"지금 기록을 덮어쓸까요":"이 날로 되돌리기",onclick:function(){ if(cloudArm===day) cloudRestore(day); else {cloudArm=day; renderParent()} }})));
+    });
+  }
+  if(cloudMsg) sec.appendChild(h("p",{"class":"hint",role:"status",text:cloudMsg}));
+  return sec;
+}
+function save(){
+  checkBadges(); state.rev=Date.now();
+  try{localStorage.setItem(LS,JSON.stringify(state))}catch(e){}
+  cloudQueue();
 }
 var CITIES={"서울":[37.5665,126.978],"인천":[37.4563,126.7052],"수원":[37.2636,127.0286],"성남":[37.42,127.1267],"고양":[37.6584,126.832],"용인":[37.2411,127.1776],
   "세종":[36.48,127.289],"대전":[36.3504,127.3845],"대구":[35.8714,128.6014],"광주":[35.1595,126.8526],"울산":[35.5384,129.3114],"부산":[35.1796,129.0756],"제주":[33.4996,126.5312]};
@@ -657,7 +759,9 @@ function fetchWeather(force){
   }).catch(function(){}).then(function(){wxBusy=false});
 }
 function connect(){
-  setSync("기록은 이 기기에 저장돼요. 부모님 메뉴에서 백업할 수 있어요.");
+  cloudLoadCfg(); cloud.startRev=state.rev||0; cloudStatus(); cloudPull(true);
+  setInterval(cloudTick,60000);
+  document.addEventListener("visibilitychange",function(){ if(document.hidden){ if(cloud.pushT) cloudPush(true) } else cloudTick() });
   fetchWeather(); setInterval(function(){fetchWeather()},10*60*1000);
   document.addEventListener("visibilitychange",function(){ if(!document.hidden) fetchWeather() });
 }
@@ -1197,7 +1301,7 @@ function twoStep(key,label,sure,fn,cls){
 }
 function renderParent(){
   var body=$("parentBody"),kids=[];
-  kids.push(h("header",null,h("h2",{text:"부모님 메뉴"}),h("button",{"class":"x",type:"button","aria-label":"닫기",text:"✕",onclick:function(){armed=null; $("parent").close()}})));
+  kids.push(h("header",null,h("h2",{text:"부모님 메뉴"}),h("button",{"class":"x",type:"button","aria-label":"닫기",text:"✕",onclick:function(){armed=null; cloudMsg=""; cloudArm=null; $("parent").close()}})));
 
   kids.push(weekReview());
   var wait=state.red.filter(function(x){return x.st==="wait"});
@@ -1270,7 +1374,8 @@ function renderParent(){
       twoStep("day","오늘 체크만 지우기","정말 오늘 체크를 지울까요",function(){delete state.days[today()]; commit()}),
       twoStep("all","별과 기록 모두 지우기","정말 모두 지울까요",function(){state.days={}; state.weeks={}; state.banked=0; state.bonus=0; state.spent=0; state.red=[]; state.miss=[]; state.badges={}; state.pq=0; commit()}))));
   var box=h("textarea",{id:"pBackup","class":"in t",rows:4,"aria-label":"백업 내용",style:"width:100%;font-size:13px"}),msg=h("p",{"class":"hint",text:""});
-  kids.push(h("section",null,h("h3",{text:"백업과 불러오기"}),h("p",{"class":"hint",text:"기록은 이 기기의 브라우저에만 있어요. 가끔 백업 내용을 복사해 메모에 붙여 두면, 기기를 바꾸거나 기록이 지워졌을 때 되살릴 수 있어요."}),
+  kids.push(cloudSection());
+  kids.push(h("section",null,h("h3",{text:"직접 백업하기"}),h("p",{"class":"hint",text:"자동 저장을 쓰지 않을 때를 위한 방법이에요. 백업 내용을 복사해 메모에 붙여 두면 나중에 되살릴 수 있어요."}),
     box,h("div",{"class":"row",style:"margin-top:8px"},
       h("button",{type:"button","class":"btn",text:"백업 내용 만들어 복사하기",onclick:function(){box.value=JSON.stringify(state); box.select();
         try{navigator.clipboard.writeText(box.value).then(function(){msg.textContent="복사했어요. 메모 앱에 붙여 넣어 두세요."},function(){msg.textContent="칸 안의 글자를 직접 복사해 주세요."})}catch(e){msg.textContent="칸 안의 글자를 직접 복사해 주세요."}}}),
